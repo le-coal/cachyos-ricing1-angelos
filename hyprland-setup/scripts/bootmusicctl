@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Control the AngelOS boot-mix daemon.
+
+Usage: bootmusicctl [ensure|status|play|pause|toggle|next|prev|stop|
+                     seek SECONDS|volume PERCENT|select INDEX|quit]
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+STATE = os.path.join(RUNTIME, "angelos-boot-music.json")
+FIFO = os.path.join(RUNTIME, "angelos-boot-music.fifo")
+PIDFILE = os.path.join(RUNTIME, "angelos-boot-music.pid")
+DAEMON = os.path.join(HOME, ".config/hypr/scripts/boot-music-daemon.py")
+LOG = "/tmp/opencode/boot-music-daemon.log"
+
+
+def daemon_pid():
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+
+def ensure():
+    if daemon_pid():
+        return True
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    logf = open(LOG, "ab")
+    subprocess.Popen(
+        [sys.executable, DAEMON],
+        stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
+        start_new_session=True, close_fds=True,
+    )
+    for _ in range(60):
+        if daemon_pid() and os.path.exists(STATE):
+            return True
+        time.sleep(0.1)
+    return bool(daemon_pid())
+
+
+def send(cmd):
+    if not ensure():
+        raise SystemExit("boot-mix daemon failed to start (see " + LOG + ")")
+    fd = os.open(FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(fd, (cmd + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def status_text():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+        t = s.get("track", {})
+        pos = int(s.get("position", 0))
+        dur = int(s.get("duration", 0))
+        return f"{'▶' if s.get('playing') else '⏸'} {t.get('artist','')} — {t.get('title','')}  {pos//60}:{pos%60:02d}/{dur//60}:{dur%60:02d}"
+    except Exception as e:
+        return f"boot-mix: not running ({e})"
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__.strip())
+        return
+    cmd = args[0].lower()
+    if cmd == "ensure":
+        print("running" if ensure() else "failed")
+    elif cmd == "status":
+        print(status_text())
+    elif cmd == "status-json":
+        try:
+            with open(STATE) as f:
+                print(f.read())
+        except Exception:
+            print("{}")
+    elif cmd == "restart":
+        send("quit")
+        time.sleep(0.4)
+        if ensure():
+            print("running")
+        else:
+            print("failed")
+    else:
+        if cmd in ("seek", "volume", "vol", "select", "track") and len(args) < 2:
+            raise SystemExit(f"{cmd} needs a value")
+        payload = cmd + (" " + " ".join(args[1:]) if len(args) > 1 else "")
+        send(payload)
+        if cmd in ("toggle", "play", "pause", "next", "prev", "stop"):
+            time.sleep(0.12)
+            print(status_text())
+
+
+if __name__ == "__main__":
+    main()
